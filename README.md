@@ -127,3 +127,4 @@ categories (HVAC/heaters, garden/outdoor, hardware, sporting goods), with genuin
 weather-driven seasonality, a couple of intermittent-demand SKUs, and one deliberate
 stockout period — so the forecasting work (step 3–4 above) has something non-trivial
 to chew on immediately instead of waiting for a design partner's real export.
+# Forecaster
