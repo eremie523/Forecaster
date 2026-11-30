@@ -32,7 +32,7 @@ services:
       - /app/node_modules  # keep the container's Linux node_modules, not the host's
     command: bun --watch src/server.ts
     healthcheck:
-      test: ["CMD", "bun", "-e", "fetch('http://localhost:8000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:8002/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 20

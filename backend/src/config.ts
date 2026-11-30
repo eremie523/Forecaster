@@ -22,6 +22,8 @@ if (!parsed.success) {
 
 const env = parsed.data;
 
+const corsOrigins = env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean);
+
 export const settings = {
   databaseUrl: env.DATABASE_URL,
   jwtSecret: env.JWT_SECRET,
@@ -30,6 +32,6 @@ export const settings = {
   uploadDir: env.UPLOAD_DIR,
   env: env.ENV,
   port: env.PORT,
-  corsOrigins: env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean),
+  corsOrigins,
   forecastCron: env.FORECAST_CRON,
 } as const;
