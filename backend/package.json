@@ -1,0 +1,31 @@
+{
+  "name": "foresight-backend",
+  "version": "0.1.0-mvp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/server.ts",
+    "start": "bun src/server.ts",
+    "worker": "bun src/worker/index.ts",
+    "worker:dev": "bun --watch src/worker/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:migrate:dev": "prisma migrate dev"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "csv-parse": "7.0.3",
+    "jose": "6.2.18",
+    "node-cron": "4.6.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "prisma": "7.10.1",
+    "typescript": "^7.0.2"
+  }
+}

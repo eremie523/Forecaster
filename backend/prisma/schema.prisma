@@ -1,0 +1,357 @@
+// FORESIGHT data model.
+//
+// Field names are deliberately snake_case: they match the Postgres columns 1:1
+// AND the JSON the API already speaks, so rows serialize straight to responses
+// without a camelCase<->snake_case mapping layer.
+//
+// What Prisma's schema language can't express lives in raw SQL inside the
+// migration files instead -- most importantly the row-level-security policies
+// that enforce tenant isolation (see prisma/migrations/0_init/migration.sql
+// and src/db.ts).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+  runtime  = "bun"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// No RLS on this table -- it's the boundary everything else is scoped to.
+model Tenant {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String   @db.VarChar(255)
+  /// ISO 3166-1 alpha-2, drives holiday calendar (FR-062, deferred) and locale
+  country    String   @default("NG") @db.VarChar(2)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+
+  // Replenishment settings (FR-043 tenant default lead time, FR-083/084 service level).
+  default_lead_time_days Int     @default(14)
+  /// Target cycle service level, 0.50-0.999 -> drives the safety-stock z-score.
+  service_level          Decimal @default(0.95) @db.Decimal(4, 3)
+  /// How often orders are placed; an order must cover lead time + this.
+  review_period_days     Int     @default(7)
+  /// Lead-time variability as a coefficient of variation (FR-082 deferred: one default for all).
+  lead_time_cv           Decimal @default(0.25) @db.Decimal(4, 3)
+
+  users              User[]
+  series_evaluations SeriesEvaluation[]
+  suppliers          Supplier[]
+  locations          Location[]
+  products           Product[]
+  sales_transactions SalesTransaction[]
+  stock_snapshots    StockSnapshot[]
+  imports            Import[]
+  forecast_runs      ForecastRun[]
+  forecasts          Forecast[]
+  recommendations    Recommendation[]
+
+  @@map("tenants")
+}
+
+/// RLS-scoped by tenant_id. FR-001/003 (MVP subset: two roles, no invite flow yet).
+/// role: "owner" | "purchasing_manager" (LOCATION_MANAGER / VIEWER deferred past MVP).
+model User {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id       String   @db.Uuid
+  email           String   @unique @db.VarChar(255)
+  hashed_password String   @db.VarChar(255)
+  role            String   @default("owner") @db.VarChar(32)
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenant_id], references: [id])
+
+  @@map("users")
+}
+
+/// FR-042/043 (MVP subset: lead time + tenant default, no MOQ/MOV/order-cycle yet).
+model Supplier {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id      String   @db.Uuid
+  /// Short identifier a product master file uses to reference the supplier (supplier_code).
+  code           String   @db.VarChar(32)
+  name           String   @db.VarChar(255)
+  /// null -> tenant default applies (FR-043)
+  lead_time_days Int?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant    @relation(fields: [tenant_id], references: [id])
+  products Product[]
+
+  @@unique([tenant_id, code], map: "uq_supplier_tenant_code")
+  @@map("suppliers")
+}
+
+/// FR-044. Lat/long required for weather features; flagged and weather-disabled without it.
+/// `code` is the short identifier a sales-history export uses to reference a location
+/// (the `location_code` column import validation expects); `name` is the UI label.
+model Location {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id  String   @db.Uuid
+  code       String   @db.VarChar(32)
+  name       String   @db.VarChar(255)
+  latitude   Decimal? @db.Decimal(9, 6)
+  longitude  Decimal? @db.Decimal(9, 6)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant             Tenant             @relation(fields: [tenant_id], references: [id])
+  sales_transactions SalesTransaction[]
+  stock_snapshots    StockSnapshot[]
+  forecasts          Forecast[]
+  recommendations    Recommendation[]
+  series_evaluations SeriesEvaluation[]
+
+  @@unique([tenant_id, code], map: "uq_location_tenant_code")
+  @@map("locations")
+}
+
+/// FR-040 (MVP subset: flat, no category hierarchy/custom attributes yet).
+model Product {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id      String   @db.Uuid
+  sku            String   @db.VarChar(64)
+  name           String   @db.VarChar(255)
+  category       String?  @db.VarChar(120)
+  supplier_id    String?  @db.Uuid
+  unit_cost      Decimal? @db.Decimal(12, 2)
+  unit_price     Decimal? @db.Decimal(12, 2)
+  case_pack_size Int      @default(1)
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant             Tenant             @relation(fields: [tenant_id], references: [id])
+  supplier           Supplier?          @relation(fields: [supplier_id], references: [id])
+  sales_transactions SalesTransaction[]
+  stock_snapshots    StockSnapshot[]
+  forecasts          Forecast[]
+  recommendations    Recommendation[]
+  series_evaluations SeriesEvaluation[]
+
+  @@unique([tenant_id, sku], map: "uq_product_tenant_sku")
+  @@map("products")
+}
+
+/// FR-020/022/025/026/027/029 (MVP import subset). One row per product-location-date-quantity.
+/// Negative quantities as same-date returns (FR-028) are deferred for MVP -- imported as-is
+/// and netted at read time later rather than at commit time.
+model SalesTransaction {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id        String   @db.Uuid
+  product_id       String   @db.Uuid
+  location_id      String   @db.Uuid
+  transaction_date DateTime @db.Date
+  quantity         Int
+  source_import_id String?  @db.Uuid
+  created_at       DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant   @relation(fields: [tenant_id], references: [id])
+  product  Product  @relation(fields: [product_id], references: [id])
+  location Location @relation(fields: [location_id], references: [id])
+
+  @@index([tenant_id, product_id, location_id, transaction_date], map: "ix_sales_tenant_product_location_date")
+  @@map("sales_transactions")
+}
+
+/// FR-056/057 (MVP: climatological normals only). Daily climate normals per
+/// grid cell, averaged over ~10 years of history from Open-Meteo. NOT tenant
+/// data -- a public-weather cache keyed by coordinates rounded to the source's
+/// ~0.25 deg grid, shared across tenants, so no RLS.
+model WeatherNormal {
+  lat_key      Decimal  @db.Decimal(6, 2)
+  lon_key      Decimal  @db.Decimal(6, 2)
+  /// 1-366
+  day_of_year  Int      @db.SmallInt
+  temp_mean_c  Float    @db.Real
+  temp_max_c   Float    @db.Real
+  temp_min_c   Float    @db.Real
+  precip_mm    Float    @db.Real
+  fetched_at   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@id([lat_key, lon_key, day_of_year])
+  @@map("weather_normals")
+}
+
+/// FR-030/031. Staleness (>7 days) is checked at read time by comparing snapshot_date to now.
+model StockSnapshot {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id     String   @db.Uuid
+  product_id    String   @db.Uuid
+  location_id   String   @db.Uuid
+  on_hand       Int
+  on_order      Int      @default(0)
+  snapshot_date DateTime @db.Date
+  /// manual | upload | connector
+  source        String   @default("manual") @db.VarChar(32)
+  created_at    DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant   @relation(fields: [tenant_id], references: [id])
+  product  Product  @relation(fields: [product_id], references: [id])
+  location Location @relation(fields: [location_id], references: [id])
+
+  @@map("stock_snapshots")
+}
+
+/// One row per uploaded file. Duplicate-import detection (FR-029) hashes the file content.
+/// `column_mapping` and `quality_report` (FR-021/022/026) are set once validation runs;
+/// `quality_report` holds rows accepted/rejected-by-reason with example rows, shown to the
+/// user for explicit confirmation before commit.
+model Import {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id      String   @db.Uuid
+  filename       String   @db.VarChar(255)
+  content_hash   String   @db.VarChar(64)
+  /// pending | validated | committed | rejected
+  status         String   @default("pending") @db.VarChar(32)
+  column_mapping Json     @default("{}")
+  quality_report Json     @default("{}")
+  staging_path   String?  @db.VarChar(512)
+  rows_accepted  Int      @default(0)
+  rows_rejected  Int      @default(0)
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenant_id], references: [id])
+
+  @@map("imports")
+}
+
+/// FR-064: every stored forecast traces back to the model/feature version that produced it.
+///
+/// Also the job queue between the two services -- Postgres is their only link:
+///   pending      -> created by the API ("Run forecast") or the nightly cron
+///   running      -> claimed by the Python ML worker (ml/)
+///   forecasted   -> ML done; forecasts + series_evaluations written
+///   recommending -> claimed by the Bun worker to compute recommendations
+///   completed    -> recommendations written
+///   failed       -> gave up after max attempts (NFR-022); see `error`
+/// Claims go through the claim_forecast_run() SQL function (FOR UPDATE SKIP
+/// LOCKED), so each run is processed exactly once however many workers run.
+model ForecastRun {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id           String    @db.Uuid
+  /// Filled in by the ML worker when it finishes; "pending" until then.
+  model_version       String    @default("pending") @db.VarChar(64)
+  feature_set_version String    @default("pending") @db.VarChar(64)
+  status              String    @default("pending") @db.VarChar(32)
+  /// manual | schedule
+  triggered_by        String    @default("manual") @db.VarChar(32)
+  horizon_days        Int       @default(180)
+  /// Last date of sales history the run trained on; forecasts start the day after.
+  history_end_date    DateTime? @db.Date
+  attempts            Int       @default(0)
+  /// Retry backoff: a failed attempt goes back to `pending` with this pushed out.
+  available_at        DateTime  @default(now()) @db.Timestamptz(6)
+  started_at          DateTime? @db.Timestamptz(6)
+  completed_at        DateTime? @db.Timestamptz(6)
+  error               String?
+  /// Run-level backtest summary (FR-073/074): WAPE / coverage per method, series counts.
+  metrics             Json      @default("{}")
+  created_at          DateTime  @default(now()) @db.Timestamptz(6)
+
+  tenant             Tenant             @relation(fields: [tenant_id], references: [id])
+  forecasts          Forecast[]
+  recommendations    Recommendation[]
+  series_evaluations SeriesEvaluation[]
+
+  @@index([status, available_at], map: "ix_forecast_runs_status_available")
+  @@map("forecast_runs")
+}
+
+/// FR-053/070/071: one row per product-location per run -- the backtest result
+/// for each candidate method and which one won. This is what makes the
+/// fallback rule auditable ("why is this SKU on moving average?").
+model SeriesEvaluation {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id         String   @db.Uuid
+  run_id            String   @db.Uuid
+  product_id        String   @db.Uuid
+  location_id       String   @db.Uuid
+  chosen_method     String   @db.VarChar(32)
+  /// Mean absolute error of q50 over the backtest window, per method (null = not evaluated).
+  mae_model         Float?
+  mae_seasonal      Float?
+  mae_moving_avg    Float?
+  /// Sum of actual demand over the backtest window (WAPE = MAE * n / actual_total).
+  actual_total      Float?
+  eval_points       Int      @default(0)
+  /// Share of actuals inside the chosen method's q10-q90 band (target ~0.80).
+  coverage_80       Float?
+  history_days      Int
+  /// Share of days with a sale in the last year; < 0.2 -> intermittent (FR-054 flag only).
+  nonzero_share     Float
+  intermittent      Boolean  @default(false)
+  low_confidence    Boolean  @default(false)
+  created_at        DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant      @relation(fields: [tenant_id], references: [id])
+  run      ForecastRun @relation(fields: [run_id], references: [id], onDelete: Cascade)
+  product  Product     @relation(fields: [product_id], references: [id])
+  location Location    @relation(fields: [location_id], references: [id])
+
+  @@unique([run_id, product_id, location_id], map: "uq_series_eval_run_series")
+  @@map("series_evaluations")
+}
+
+/// FR-050/051: one row per product-location-date, quantiles at p10/p50/p90.
+/// `method` distinguishes baseline_seasonal_naive / baseline_moving_average / lightgbm_quantile
+/// so FR-053's fallback logic is a query, not a separate code path.
+model Forecast {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id     String   @db.Uuid
+  run_id        String   @db.Uuid
+  product_id    String   @db.Uuid
+  location_id   String   @db.Uuid
+  forecast_date DateTime @db.Date
+  method        String   @db.VarChar(32)
+  q10           Decimal  @db.Decimal(12, 3)
+  q50           Decimal  @db.Decimal(12, 3)
+  q90           Decimal  @db.Decimal(12, 3)
+  /// Expected (mean) demand. Unlike quantiles, means add up: demand over a lead
+  /// time is the sum of daily means, never the sum of daily medians (which is 0
+  /// for a slow seller that sells nothing on a typical day).
+  mean          Decimal  @default(0) @db.Decimal(12, 3)
+  created_at    DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant      @relation(fields: [tenant_id], references: [id])
+  /// Cascade: the ML worker prunes old runs' forecasts by deleting nothing but the run's rows.
+  run      ForecastRun @relation(fields: [run_id], references: [id], onDelete: Cascade)
+  product  Product     @relation(fields: [product_id], references: [id])
+  location Location    @relation(fields: [location_id], references: [id])
+
+  @@index([tenant_id, product_id, location_id, forecast_date], map: "ix_forecasts_tenant_product_location_date")
+  @@index([run_id, product_id, location_id, forecast_date], map: "ix_forecasts_run_series_date")
+  @@map("forecasts")
+}
+
+/// FR-080-089 (MVP subset). `explanation` holds the FR-075 structured explanation object
+/// (forecast demand/range, current stock, lead time + source, safety stock, service level,
+/// method) as JSONB so the UI can render it without a second query.
+model Recommendation {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenant_id               String    @db.Uuid
+  run_id                  String    @db.Uuid
+  product_id              String    @db.Uuid
+  location_id             String    @db.Uuid
+  safety_stock            Decimal   @db.Decimal(12, 3)
+  reorder_point           Decimal   @db.Decimal(12, 3)
+  recommended_quantity    Int
+  approved_quantity       Int?
+  projected_stockout_date DateTime? @db.Date
+  order_by_date           DateTime? @db.Date
+  /// Expected lost revenue if not ordered: units short over lead time x unit_price. Ranks the list.
+  revenue_at_risk         Decimal   @default(0) @db.Decimal(14, 2)
+  /// pending | approved | edited | dismissed | superseded (replaced by a newer run before a decision)
+  status                  String    @default("pending") @db.VarChar(32)
+  explanation             Json      @default("{}")
+  decided_at              DateTime? @db.Timestamptz(6)
+  decided_by              String?   @db.Uuid
+  created_at              DateTime  @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant      @relation(fields: [tenant_id], references: [id])
+  run      ForecastRun @relation(fields: [run_id], references: [id])
+  product  Product     @relation(fields: [product_id], references: [id])
+  location Location    @relation(fields: [location_id], references: [id])
+
+  @@index([tenant_id, status, order_by_date], map: "ix_recommendations_tenant_status_due")
+  @@map("recommendations")
+}
