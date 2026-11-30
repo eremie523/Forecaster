@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: foresight
+      POSTGRES_PASSWORD: foresight
+      POSTGRES_DB: foresight
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U foresight -d foresight"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RUN_MIGRATIONS: "true"  # the one service that generates the client + applies migrations on boot; see entrypoint.sh
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - /app/node_modules  # keep the container's Linux node_modules, not the host's
+    command: bun --watch src/server.ts
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:8000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy  # client generated + migrations applied by then
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    command: bun --watch src/worker/index.ts
+
+  # Python ML worker: claims queued forecast runs from Postgres, trains the
+  # LightGBM quantile models, backtests against the baselines and writes
+  # forecasts back. Postgres is its only link to the rest of the stack.
+  ml:
+    build: ./ml
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      WEATHER_ENABLED: "true"  # fetch climate normals from Open-Meteo (cached in weather_normals)
+    depends_on:
+      backend:
+        condition: service_healthy  # migrations applied by then
+    volumes:
+      - ./ml/foresight_ml:/ml/foresight_ml
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    command: npm run dev -- --host
+
+volumes:
+  postgres_data:
